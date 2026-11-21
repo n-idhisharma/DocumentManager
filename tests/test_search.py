@@ -1,9 +1,19 @@
 from io import BytesIO
+import json
+from types import SimpleNamespace
 
 from docx import Document
 import pytest
 
-from document_manager.search import DocumentSearch, chunk_text, extract_text
+import document_manager.search as search_module
+from document_manager.search import (
+    DocumentSearch,
+    MIN_VECTOR_SIMILARITY,
+    SEARCH_API_VERSION,
+    SEMANTIC_CONFIGURATION,
+    chunk_text,
+    extract_text,
+)
 
 
 def test_chunk_text_preserves_terms_across_boundaries():
@@ -35,7 +45,7 @@ def test_extract_rejects_unsupported_document_type():
         extract_text("image.png", b"data")
 
 
-def test_search_sends_keyword_and_vector_queries():
+def test_search_sends_thresholded_hybrid_query(monkeypatch):
     class FakeVector:
         def tolist(self):
             return [0.25] * 384
@@ -45,25 +55,60 @@ def test_search_sends_keyword_and_vector_queries():
             assert query == "invoice terms"
             return iter([FakeVector()])
 
-    class FakeSearchClient:
-        def search(self, **kwargs):
-            self.kwargs = kwargs
-            return iter([{
-                "file_name": "invoice.pdf",
-                "blob_name": "blob-id.pdf",
-                "content": "Payment is due in 30 days.",
-                "@search.score": 1.0,
-            }])
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            return json.dumps({
+                "value": [
+                    {
+                        "file_name": f"invoice-{index}.pdf",
+                        "blob_name": f"blob-{index}.pdf",
+                        "content": f"Payment detail {index}.",
+                        "@search.score": 1.0,
+                        "@search.rerankerScore": 2.4,
+                    }
+                    for index in range(4)
+                ]
+            }).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        body = json.loads(request.data)
+        assert request.full_url.endswith(
+            f"/indexes/documents/docs/search?api-version={SEARCH_API_VERSION}"
+        )
+        assert timeout == 30
+        assert body["search"] == "invoice terms"
+        assert body["searchMode"] == "all"
+        assert body["queryType"] == "semantic"
+        assert body["semanticConfiguration"] == SEMANTIC_CONFIGURATION
+        assert body["vectorQueries"][0]["k"] == 50
+        assert body["top"] == 50
+        assert body["vectorQueries"][0]["threshold"] == {
+            "kind": "vectorSimilarity",
+            "value": MIN_VECTOR_SIMILARITY,
+        }
+        return FakeResponse()
+
+    monkeypatch.setattr(search_module, "urlopen", fake_urlopen)
 
     service = DocumentSearch.__new__(DocumentSearch)
+    service.config = SimpleNamespace(
+        endpoint="https://search.example.net",
+        index_name="documents",
+        admin_key="test-key",
+    )
     service._embedder = FakeEmbedder()
-    service._search_client = FakeSearchClient()
 
     results = service.search("invoice terms")
 
-    assert service._search_client.kwargs["search_text"] == "invoice terms"
-    assert service._search_client.kwargs["vector_queries"][0].fields == "content_vector"
-    assert results[0]["file_name"] == "invoice.pdf"
+    assert results[0]["file_name"] == "invoice-0.pdf"
+    assert len(results) == 3
+    assert results[0]["reranker_score"] == 2.4
 
 
 def test_search_index_defines_vector_and_text_fields():
@@ -81,3 +126,7 @@ def test_search_index_defines_vector_and_text_fields():
     assert fields["content"].searchable
     assert fields["content_vector"].vector_search_dimensions == 384
     assert service._index_client.index.vector_search.profiles[0].name == "document-vector-profile"
+    assert (
+        service._index_client.index.semantic_search.default_configuration_name
+        == SEMANTIC_CONFIGURATION
+    )

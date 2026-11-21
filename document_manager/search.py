@@ -3,13 +3,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
-from typing import Iterable
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 from zipfile import BadZipFile
 
 from azure.core.credentials import AzureKeyCredential
@@ -22,11 +24,14 @@ from azure.search.documents.indexes.models import (
     SearchFieldDataType,
     SearchIndex,
     SearchableField,
+    SemanticConfiguration,
+    SemanticField,
+    SemanticPrioritizedFields,
+    SemanticSearch,
     SimpleField,
     VectorSearch,
     VectorSearchProfile,
 )
-from azure.search.documents.models import VectorizedQuery
 import psycopg
 from fastembed import TextEmbedding
 from pgvector import Vector
@@ -41,6 +46,9 @@ EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 EMBEDDING_DIMENSIONS = 384
 CHUNK_SIZE = 1200
 CHUNK_OVERLAP = 200
+SEARCH_API_VERSION = "2026-11-01-preview"
+MIN_VECTOR_SIMILARITY = 0.8
+SEMANTIC_CONFIGURATION = "document-semantic-config"
 
 
 class SearchIntegrationError(Exception):
@@ -208,11 +216,24 @@ class DocumentSearch:
                 )
             ],
         )
+        semantic_search = SemanticSearch(
+            configurations=[
+                SemanticConfiguration(
+                    name=SEMANTIC_CONFIGURATION,
+                    prioritized_fields=SemanticPrioritizedFields(
+                        title_field=SemanticField(field_name="file_name"),
+                        content_fields=[SemanticField(field_name="content")],
+                    ),
+                )
+            ],
+            default_configuration_name=SEMANTIC_CONFIGURATION,
+        )
         self._index_client.create_or_update_index(
             SearchIndex(
                 name=self.config.index_name,
                 fields=fields,
                 vector_search=vector_search,
+                semantic_search=semantic_search,
             )
         )
 
@@ -337,36 +358,86 @@ class DocumentSearch:
             raise SearchIntegrationError("Unable to remove stale pgvector chunks.") from exc
         return len(documents)
 
-    def search(self, query: str, limit: int = 5) -> list[dict]:
+    def search(self, query: str, limit: int = 3) -> list[dict]:
         if not query.strip():
             return []
         try:
             query_vector = next(self._embedder.query_embed(query)).tolist()
         except (OSError, RuntimeError, ValueError) as exc:
             raise SearchIntegrationError("The local embedding model failed.") from exc
-        vector_query = VectorizedQuery(
-            vector=query_vector,
-            k_nearest_neighbors=limit * 2,
-            fields="content_vector",
+        request_body = {
+            "search": query,
+            "searchMode": "all",
+            "vectorQueries": [
+                {
+                    "kind": "vector",
+                    "vector": query_vector,
+                    "k": 50,
+                    "fields": "content_vector",
+                    "threshold": {
+                        "kind": "vectorSimilarity",
+                        "value": MIN_VECTOR_SIMILARITY,
+                    },
+                }
+            ],
+            "queryType": "semantic",
+            "semanticConfiguration": SEMANTIC_CONFIGURATION,
+            "select": "file_name,blob_name,chunk_index,content",
+            "top": 50,
+        }
+        request = Request(
+            (
+                f"{self.config.endpoint.rstrip('/')}/indexes/"
+                f"{self.config.index_name}/docs/search"
+                f"?api-version={SEARCH_API_VERSION}"
+            ),
+            data=json.dumps(request_body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "api-key": self.config.admin_key,
+            },
+            method="POST",
         )
         try:
-            results: Iterable = self._search_client.search(
-                search_text=query,
-                vector_queries=[vector_query],
-                select=["file_name", "blob_name", "chunk_index", "content"],
-                top=limit,
+            with urlopen(request, timeout=30) as response:
+                payload = json.loads(response.read())
+        except HTTPError as exc:
+            raise SearchIntegrationError(
+                f"Azure AI Search hybrid query failed (HTTP {exc.code})."
+            ) from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            raise SearchIntegrationError(
+                "Unable to connect to Azure AI Search for the hybrid query."
+            ) from exc
+        except json.JSONDecodeError as exc:
+            raise SearchIntegrationError(
+                "Azure AI Search returned an invalid hybrid-search response."
+            ) from exc
+
+        if not isinstance(payload, dict):
+            raise SearchIntegrationError(
+                "Azure AI Search returned an invalid hybrid-search response."
             )
+        results = payload.get("value")
+        if not isinstance(results, list):
+            raise SearchIntegrationError(
+                "Azure AI Search returned an invalid hybrid-search response."
+            )
+        try:
             return [
                 {
                     "file_name": result["file_name"],
                     "blob_name": result["blob_name"],
                     "content": result["content"],
                     "score": result.get("@search.score", 0),
+                    "reranker_score": result.get("@search.rerankerScore"),
                 }
-                for result in results
+                for result in results[:limit]
             ]
-        except AzureError as exc:
-            raise SearchIntegrationError("Azure AI Search hybrid query failed.") from exc
+        except KeyError as exc:
+            raise SearchIntegrationError(
+                "Azure AI Search returned an incomplete hybrid-search result."
+            ) from exc
 
     def delete_document(self, blob_name: str) -> None:
         try:

@@ -45,7 +45,7 @@ The database is bound to localhost on port 54329. The app enables the pgvector e
 streamlit run app.py
 ```
 
-Open the URL printed by Streamlit (normally `http://localhost:8501`). Uploads are stored in Blob Storage and indexed for hybrid search. Use **Index all stored documents** to ingest documents already in the container. Azure AI Search combines keyword matching with vector similarity; pgvector retains the corresponding vectors locally.
+Open the URL printed by Streamlit (normally `http://localhost:8501`). Use the sidebar to switch between **Document ingestion** and **Search**. Uploads are stored in Blob Storage and indexed for hybrid search. Use **Index all stored documents** to ingest documents already in the container. Azure AI Search requires all query terms for keyword matches, combines those results with vector matches above a 0.8 similarity score, and then applies Semantic Ranker to the top three results. pgvector retains the corresponding vectors locally.
 
 ## Tests
 
