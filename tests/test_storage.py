@@ -52,12 +52,17 @@ class MockBlobClient:
     def __init__(self):
         self.upload_args = None
         self.properties = None
+        self.content = b""
 
     def upload_blob(self, content, **kwargs):
         self.upload_args = (content, kwargs)
+        self.content = content
 
     def get_blob_properties(self):
         return SimpleNamespace(last_modified=datetime(2026, 1, 1, tzinfo=timezone.utc))
+
+    def download_blob(self):
+        return SimpleNamespace(readall=lambda: self.content)
 
 
 class MockContainerClient:
@@ -136,6 +141,13 @@ def test_list_excludes_non_document_blobs(mock_store):
     documents = store.list_documents()
 
     assert [document.blob_name for document in documents] == ["report.pdf"]
+
+
+def test_download_reads_blob_content(mock_store):
+    store, container = mock_store
+    container.blob.content = PDF
+
+    assert store.download("abc.pdf") == PDF
 
 
 def test_delete_calls_container(mock_store):

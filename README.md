@@ -1,6 +1,6 @@
 # DocumentManager
 
-A Streamlit application for uploading, listing, and deleting PDF, DOC, and DOCX files in an **existing** Azure Blob Storage container.
+A Streamlit application for uploading, listing, deleting, and searching PDF, DOC, and DOCX files in an **existing** Azure Blob Storage container. Document chunks are embedded locally, stored in PostgreSQL with pgvector, and indexed in Azure AI Search for hybrid keyword and vector search.
 
 ## Prerequisites
 
@@ -8,8 +8,10 @@ A Streamlit application for uploading, listing, and deleting PDF, DOC, and DOCX 
 - An existing Azure Storage account and private container
 - Azure CLI for local development authentication
 - RBAC permission to read/write/delete blobs, such as `Storage Blob Data Contributor`
+- Docker Desktop for local PostgreSQL with pgvector
+- An Azure AI Search service (the Free tier is sufficient for a small prototype)
 
-The application does not create Azure resources, storage accounts, containers, or deployments.
+The application does not create Azure Storage resources. Create or configure Azure AI Search separately and provide its endpoint and admin key in the local environment file.
 
 ## Setup
 
@@ -27,15 +29,15 @@ az login
 az account show
 ```
 
-Configure environment variables in PowerShell:
+Merge the relevant variables from `.env.example` into `document_manager/.env`, preserving its existing Blob Storage settings. Keep this file local; it contains the Search admin key and local database password. The app loads this file at startup.
+
+For local pgvector, choose a strong `PGVECTOR_PASSWORD` in the same file. Then start the database from the project root:
 
 ```powershell
-$env:AZURE_STORAGE_ACCOUNT_URL="https://<account-name>.blob.core.windows.net"
-$env:AZURE_STORAGE_CONTAINER="<existing-container-name>"
-$env:MAX_UPLOAD_SIZE_MB="25"
+docker compose --env-file document_manager/.env up -d
 ```
 
-Do not add account keys, SAS tokens, or connection strings. See `.env.example` for variable names only.
+The database is bound to localhost on port 54329. The app enables the pgvector extension and creates its chunk table on first use. The local embedding model is downloaded on first indexing. Legacy `.doc` files require `antiword`; PDF and DOCX are handled directly.
 
 ## Run
 
@@ -43,7 +45,7 @@ Do not add account keys, SAS tokens, or connection strings. See `.env.example` f
 streamlit run app.py
 ```
 
-Open the URL printed by Streamlit (normally `http://localhost:8501`). The app uploads each file under a generated blob identifier and preserves the sanitized original name as blob metadata.
+Open the URL printed by Streamlit (normally `http://localhost:8501`). Uploads are stored in Blob Storage and indexed for hybrid search. Use **Index all stored documents** to ingest documents already in the container. Azure AI Search combines keyword matching with vector similarity; pgvector retains the corresponding vectors locally.
 
 ## Tests
 

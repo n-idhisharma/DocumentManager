@@ -171,6 +171,16 @@ class BlobDocumentStore:
         except AzureError as exc:
             raise StorageError("Unable to list documents.") from exc
 
+    def download(self, blob_name: str) -> bytes:
+        if not blob_name or "/" in blob_name or "\\" in blob_name:
+            raise ValueError("Invalid document identifier.")
+        try:
+            return self._container.get_blob_client(blob_name).download_blob().readall()
+        except ResourceNotFoundError as exc:
+            raise BlobNotFoundError("The document no longer exists.") from exc
+        except AzureError as exc:
+            raise StorageError("Unable to download the document.") from exc
+
     def delete(self, blob_name: str) -> None:
         if not blob_name or "/" in blob_name or "\\" in blob_name:
             raise ValueError("Invalid document identifier.")

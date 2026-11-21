@@ -1,7 +1,10 @@
 import os
+from pathlib import Path
 
 import streamlit as st
+from azure.core.exceptions import AzureError
 from dotenv import load_dotenv
+import psycopg
 
 from document_manager.storage import (
     BlobDocumentStore,
@@ -9,9 +12,14 @@ from document_manager.storage import (
     StorageConfig,
     StorageError,
 )
+from document_manager.search import (
+    DocumentSearch,
+    SearchConfig,
+    SearchIntegrationError,
+)
 
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / "document_manager" / ".env")
 
 st.set_page_config(page_title="DocumentManager", page_icon="📄", layout="wide")
 
@@ -40,8 +48,20 @@ def get_store():
     return BlobDocumentStore(get_config())
 
 
+@st.cache_resource
+def get_search():
+    return DocumentSearch(SearchConfig.from_environment())
+
+
 st.title("DocumentManager")
 st.caption("Upload, list, and delete PDF, DOC, and DOCX documents.")
+
+if message := st.session_state.pop("upload_message", None):
+    st.success(message)
+if message := st.session_state.pop("upload_index_error", None):
+    st.warning(message)
+if message := st.session_state.pop("delete_index_error", None):
+    st.warning(message)
 
 try:
     store = get_store()
@@ -70,7 +90,19 @@ if uploaded_file:
                     uploaded_file.getvalue(),
                     uploaded_file.type,
                 )
-            st.success(f'Uploaded "{document.display_name}".')
+            st.session_state["upload_message"] = f'Uploaded "{document.display_name}".'
+            try:
+                search = get_search()
+                count = search.index_document(
+                    document.blob_name,
+                    document.display_name,
+                    uploaded_file.getvalue(),
+                )
+                st.session_state["upload_message"] += f" Indexed {count} text chunks."
+            except (ValueError, SearchIntegrationError, AzureError, psycopg.Error) as exc:
+                st.session_state["upload_index_error"] = (
+                    f"Upload succeeded, but indexing failed: {exc}"
+                )
             st.rerun()
         except ValueError as exc:
             st.error(str(exc))
@@ -110,6 +142,12 @@ if pending:
             try:
                 store.delete(pending.blob_name)
                 st.success(f'Deleted "{pending.display_name}".')
+                try:
+                    get_search().delete_document(pending.blob_name)
+                except (ValueError, SearchIntegrationError, AzureError, psycopg.Error) as exc:
+                    st.session_state["delete_index_error"] = (
+                        f"Blob deleted, but search-index cleanup failed: {exc}"
+                    )
                 st.session_state.pop("pending_delete", None)
                 st.rerun()
             except BlobNotFoundError:
@@ -121,3 +159,44 @@ if pending:
         if st.button("Cancel"):
             st.session_state.pop("pending_delete", None)
             st.rerun()
+
+st.divider()
+st.subheader("Hybrid search")
+st.caption("Search combines Azure AI Search keyword matching and vector similarity.")
+query = st.text_input("Search documents")
+if st.button("Search", disabled=not query.strip()):
+    try:
+        with st.spinner("Searching..."):
+            results = get_search().search(query)
+        if not results:
+            st.info("No matching document chunks were found.")
+        for result in results:
+            st.text(result["file_name"])
+            st.text(result["content"])
+
+    except (ValueError, SearchIntegrationError, AzureError, psycopg.Error) as exc:
+        st.error(f"Search is unavailable: {exc}")
+
+if st.button("Index all stored documents"):
+    try:
+        search = get_search()
+        documents = store.list_documents()
+        indexed = 0
+        failures = []
+        with st.spinner(f"Indexing {len(documents)} documents..."):
+            for document in documents:
+                try:
+                    count = search.index_document(
+                        document.blob_name,
+                        document.display_name,
+                        store.download(document.blob_name),
+                    )
+                    indexed += count
+                except (ValueError, BlobNotFoundError, StorageError,
+                        SearchIntegrationError, AzureError, psycopg.Error) as exc:
+                    failures.append(f"{document.display_name}: {exc}")
+        st.success(f"Indexed {indexed} text chunks from {len(documents) - len(failures)} documents.")
+        if failures:
+            st.warning("Some documents could not be indexed:\n\n" + "\n".join(failures))
+    except (ValueError, StorageError, SearchIntegrationError, AzureError, psycopg.Error) as exc:
+        st.error(f"Indexing is unavailable: {exc}")
