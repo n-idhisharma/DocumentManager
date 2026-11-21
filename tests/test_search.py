@@ -1,3 +1,4 @@
+import asyncio
 from io import BytesIO
 import json
 from types import SimpleNamespace
@@ -109,6 +110,96 @@ def test_search_sends_thresholded_hybrid_query(monkeypatch):
     assert results[0]["file_name"] == "invoice-0.pdf"
     assert len(results) == 3
     assert results[0]["reranker_score"] == 2.4
+
+
+def test_search_stream_yields_ranked_results_before_response_finishes(monkeypatch):
+    class FakeVector:
+        def tolist(self):
+            return [0.25] * 384
+
+    class FakeEmbedder:
+        def query_embed(self, query):
+            assert query == "invoice terms"
+            return iter([FakeVector()])
+
+    first_result = {
+        "file_name": "invoice.pdf",
+        "blob_name": "invoice",
+        "content": "Payment terms.",
+        "@search.score": 1.0,
+        "@search.rerankerScore": 2.4,
+    }
+    second_result = {
+        "file_name": "large.pdf",
+        "blob_name": "large",
+        "content": "later result " * 12000,
+        "@search.score": 0.9,
+    }
+    response_body = json.dumps({"value": [first_result, second_result]}).encode()
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self):
+            self.bytes_yielded = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def aiter_bytes(self):
+            for start in range(0, len(response_body), 8192):
+                chunk = response_body[start:start + 8192]
+                self.bytes_yielded += len(chunk)
+                yield chunk
+
+    response = FakeResponse()
+
+    class FakeClient:
+        def __init__(self, timeout):
+            assert timeout == 30
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        def stream(self, method, url, content, headers):
+            assert method == "POST"
+            assert url.endswith(
+                f"/indexes/documents/docs/search?api-version={SEARCH_API_VERSION}"
+            )
+            body = json.loads(content)
+            assert body["search"] == "invoice terms"
+            assert body["vectorQueries"][0]["threshold"]["value"] == MIN_VECTOR_SIMILARITY
+            assert any(name.lower() == "api-key" for name in headers)
+            assert any(name.lower() == "content-type" for name in headers)
+            return response
+
+    monkeypatch.setattr(search_module.httpx, "AsyncClient", FakeClient)
+    service = DocumentSearch.__new__(DocumentSearch)
+    service.config = SimpleNamespace(
+        endpoint="https://search.example.net",
+        index_name="documents",
+        admin_key="test-key",
+    )
+    service._embedder = FakeEmbedder()
+
+    async def get_first_result():
+        results = service.search_stream("invoice terms", limit=1)
+        try:
+            return await anext(results)
+        finally:
+            await results.aclose()
+
+    result = asyncio.run(get_first_result())
+
+    assert result["file_name"] == "invoice.pdf"
+    assert result["reranker_score"] == 2.4
+    assert response.bytes_yielded < len(response_body)
 
 
 def test_search_index_defines_vector_and_text_fields():

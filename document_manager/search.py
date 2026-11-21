@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
@@ -16,6 +18,8 @@ from zipfile import BadZipFile
 
 from azure.core.credentials import AzureKeyCredential
 from azure.core.exceptions import AzureError
+import httpx
+import ijson
 from azure.search.documents import SearchClient
 from azure.search.documents.indexes import SearchIndexClient
 from azure.search.documents.indexes.models import (
@@ -49,6 +53,34 @@ CHUNK_OVERLAP = 200
 SEARCH_API_VERSION = "2026-11-01-preview"
 MIN_VECTOR_SIMILARITY = 0.8
 SEMANTIC_CONFIGURATION = "document-semantic-config"
+
+
+class _AsyncResponseReader:
+    def __init__(self, chunks: AsyncIterator[bytes]):
+        self._chunks = chunks.__aiter__()
+        self._buffer = bytearray()
+        self._finished = False
+
+    async def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        if size < 0:
+            while not self._finished:
+                try:
+                    self._buffer.extend(await self._chunks.__anext__())
+                except StopAsyncIteration:
+                    self._finished = True
+            result = bytes(self._buffer)
+            self._buffer.clear()
+            return result
+        if not self._buffer and not self._finished:
+            try:
+                self._buffer.extend(await self._chunks.__anext__())
+            except StopAsyncIteration:
+                self._finished = True
+        result = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return result
 
 
 class SearchIntegrationError(Exception):
@@ -361,10 +393,78 @@ class DocumentSearch:
     def search(self, query: str, limit: int = 3) -> list[dict]:
         if not query.strip():
             return []
+        request = self._build_search_request(query, self._embed_query(query))
         try:
-            query_vector = next(self._embedder.query_embed(query)).tolist()
+            with urlopen(request, timeout=30) as response:
+                payload = json.loads(response.read())
+        except HTTPError as exc:
+            raise SearchIntegrationError(
+                f"Azure AI Search hybrid query failed (HTTP {exc.code})."
+            ) from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            raise SearchIntegrationError(
+                "Unable to connect to Azure AI Search for the hybrid query."
+            ) from exc
+        except json.JSONDecodeError as exc:
+            raise SearchIntegrationError(
+                "Azure AI Search returned an invalid hybrid-search response."
+            ) from exc
+
+        if not isinstance(payload, dict) or not isinstance(payload.get("value"), list):
+            raise SearchIntegrationError(
+                "Azure AI Search returned an invalid hybrid-search response."
+            )
+        return [self._format_search_result(result) for result in payload["value"][:limit]]
+
+    async def search_stream(
+        self,
+        query: str,
+        limit: int = 3,
+    ) -> AsyncIterator[dict]:
+        if not query.strip() or limit <= 0:
+            return
+        query_vector = await asyncio.to_thread(self._embed_query, query)
+        request = self._build_search_request(query, query_vector)
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                async with client.stream(
+                    "POST",
+                    request.full_url,
+                    content=request.data,
+                    headers=dict(request.header_items()),
+                ) as response:
+                    if response.status_code >= 400:
+                        raise SearchIntegrationError(
+                            "Azure AI Search hybrid query failed "
+                            f"(HTTP {response.status_code})."
+                        )
+                    reader = _AsyncResponseReader(response.aiter_bytes())
+                    count = 0
+                    async for result in ijson.items_async(reader, "value.item"):
+                        yield self._format_search_result(result)
+                        count += 1
+                        if count >= limit:
+                            break
+        except httpx.TimeoutException as exc:
+            raise SearchIntegrationError(
+                "Azure AI Search hybrid query timed out."
+            ) from exc
+        except httpx.TransportError as exc:
+            raise SearchIntegrationError(
+                "Unable to connect to Azure AI Search for the hybrid query."
+            ) from exc
+        except ijson.common.JSONError as exc:
+            raise SearchIntegrationError(
+                "Azure AI Search returned an invalid hybrid-search response."
+            ) from exc
+
+    def _embed_query(self, query: str) -> list[float]:
+        try:
+            return next(self._embedder.query_embed(query)).tolist()
         except (OSError, RuntimeError, ValueError) as exc:
             raise SearchIntegrationError("The local embedding model failed.") from exc
+
+    def _build_search_request(self, query: str, query_vector: list[float]) -> Request:
         request_body = {
             "search": query,
             "searchMode": "all",
@@ -385,7 +485,7 @@ class DocumentSearch:
             "select": "file_name,blob_name,chunk_index,content",
             "top": 50,
         }
-        request = Request(
+        return Request(
             (
                 f"{self.config.endpoint.rstrip('/')}/indexes/"
                 f"{self.config.index_name}/docs/search"
@@ -398,43 +498,22 @@ class DocumentSearch:
             },
             method="POST",
         )
-        try:
-            with urlopen(request, timeout=30) as response:
-                payload = json.loads(response.read())
-        except HTTPError as exc:
-            raise SearchIntegrationError(
-                f"Azure AI Search hybrid query failed (HTTP {exc.code})."
-            ) from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            raise SearchIntegrationError(
-                "Unable to connect to Azure AI Search for the hybrid query."
-            ) from exc
-        except json.JSONDecodeError as exc:
-            raise SearchIntegrationError(
-                "Azure AI Search returned an invalid hybrid-search response."
-            ) from exc
 
-        if not isinstance(payload, dict):
-            raise SearchIntegrationError(
-                "Azure AI Search returned an invalid hybrid-search response."
-            )
-        results = payload.get("value")
-        if not isinstance(results, list):
-            raise SearchIntegrationError(
-                "Azure AI Search returned an invalid hybrid-search response."
-            )
+    @staticmethod
+    def _format_search_result(result: dict) -> dict:
         try:
-            return [
-                {
-                    "file_name": result["file_name"],
-                    "blob_name": result["blob_name"],
-                    "content": result["content"],
-                    "score": result.get("@search.score", 0),
-                    "reranker_score": result.get("@search.rerankerScore"),
-                }
-                for result in results[:limit]
-            ]
-        except KeyError as exc:
+            score = result.get("@search.score", 0)
+            reranker_score = result.get("@search.rerankerScore")
+            return {
+                "file_name": result["file_name"],
+                "blob_name": result["blob_name"],
+                "content": result["content"],
+                "score": float(score),
+                "reranker_score": (
+                    float(reranker_score) if reranker_score is not None else None
+                ),
+            }
+        except (KeyError, TypeError, ValueError) as exc:
             raise SearchIntegrationError(
                 "Azure AI Search returned an incomplete hybrid-search result."
             ) from exc

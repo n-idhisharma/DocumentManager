@@ -45,7 +45,45 @@ The database is bound to localhost on port 54329. The app enables the pgvector e
 streamlit run app.py
 ```
 
-Open the URL printed by Streamlit (normally `http://localhost:8501`). Use the sidebar to switch between **Document ingestion** and **Search**. Uploads are stored in Blob Storage and indexed for hybrid search. Use **Index all stored documents** to ingest documents already in the container. Azure AI Search requires all query terms for keyword matches, combines those results with vector matches above a 0.8 similarity score, and then applies Semantic Ranker to the top three results. pgvector retains the corresponding vectors locally.
+Open the URL printed by Streamlit (normally `http://localhost:8501`). Use the sidebar to switch between **Document ingestion** and **Search**. Uploads are stored in Blob Storage and queued for indexing; **Index all stored documents** queues existing documents in one database transaction. A background worker processes one document at a time, retries transient failures up to three times, and records status in PostgreSQL. The ingestion page refreshes status automatically and allows failed jobs to be retried. Azure AI Search chunk uploads are sent in batches of up to 500; pgvector retains the corresponding vectors locally.
+
+The worker runs in the Streamlit process, while its queue is persisted in PostgreSQL. Pending jobs survive an app restart and are reclaimed if a worker lease expires. For a larger deployment, run the same queue consumer as a separately managed worker service rather than scaling the Streamlit process.
+
+Azure AI Search requires all query terms for keyword matches, combines those results with vector matches above a 0.8 similarity score, and then applies Semantic Ranker to the top three results.
+
+## Architecture and data flow
+
+```mermaid
+flowchart LR
+    User[User / Browser]
+    UI[Streamlit app]
+    Blob[Azure Blob Storage<br/>Original documents]
+    Queue[(PostgreSQL<br/>Durable ingestion queue)]
+    Worker[Background worker<br/>Single bounded consumer]
+    Extract[Text extraction<br/>pypdf / python-docx / antiword]
+    Embed[FastEmbed<br/>BAAI/bge-small-en-v1.5]
+    PG[(PostgreSQL + pgvector<br/>Chunk text and embeddings)]
+    AIS[Azure AI Search<br/>Chunk index]
+
+    User -->|Upload| UI
+    UI -->|Store original| Blob
+    UI -->|Enqueue blob ID and filename| Queue
+    Queue -->|Claim, lease, retry| Worker
+    Worker -->|Download source| Blob
+    Worker --> Extract
+    Extract -->|Text chunks| Embed
+    Embed -->|Embeddings and chunk metadata| PG
+    Embed -->|Batches of up to 500 chunks| AIS
+
+    User -->|Search query| UI
+    UI -->|Async local query embedding| Embed
+    UI -->|Async hybrid HTTP query| AIS
+    AIS -->|Ranked top 3 streamed via httpx + ijson| UI
+    UI -->|On-demand authenticated download| Blob
+    UI --> User
+```
+
+Original files remain in Blob Storage. PostgreSQL stores the durable job queue and a pgvector copy of indexed chunks and embeddings; Azure AI Search serves the hybrid keyword/vector queries and semantic reranking. Each ingestion job processes one document at a time, retries failures up to three times, and exposes status in the Streamlit UI. Search uses an asynchronous HTTP response stream; `ijson` parses ranked hits incrementally and Streamlit renders each result as it arrives, up to three results. Azure AI Search returns ranked JSON rather than server-pushed events, so the UI streams results as response data arrives. Each result has a small download icon beside its title; activating it fetches the original from Blob Storage using the app's Azure identity without exposing a public Blob URL.
 
 ## Tests
 
