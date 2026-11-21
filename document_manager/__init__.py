@@ -1,0 +1,1 @@
+"""DocumentManager application package."""
