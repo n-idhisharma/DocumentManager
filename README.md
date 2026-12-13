@@ -1,4 +1,4 @@
-# DocumentManager
+# Document Manager & Search
 
 A Streamlit application for uploading, listing, deleting, and searching PDF, DOC, and DOCX files in an **existing** Azure Blob Storage container. Document chunks are embedded locally, stored in PostgreSQL with pgvector, and indexed in Azure AI Search for hybrid keyword and vector search.
 
