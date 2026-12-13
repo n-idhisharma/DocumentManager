@@ -46,6 +46,10 @@ streamlit run app.py
 ```
 
 Open the URL printed by Streamlit (normally `http://localhost:8501`). Use the sidebar to switch between **Document ingestion** and **Search**. Uploads are stored in Blob Storage and queued for indexing; **Index all stored documents** queues existing documents in one database transaction. A background worker processes one document at a time, retries transient failures up to three times, and records status in PostgreSQL. The ingestion page refreshes status automatically and allows failed jobs to be retried. Azure AI Search chunk uploads are sent in batches of up to 500; pgvector retains the corresponding vectors locally.
+<img width="1256" height="526" alt="image" src="https://github.com/user-attachments/assets/b8073213-592c-4b07-bbfd-c6480cd2ecf6" />
+
+<img width="1261" height="383" alt="image" src="https://github.com/user-attachments/assets/ef3d77d6-2f14-4bcc-ae00-f86ec8ea2144" />
+
 
 The worker runs in the Streamlit process, while its queue is persisted in PostgreSQL. Pending jobs survive an app restart and are reclaimed if a worker lease expires. For a larger deployment, run the same queue consumer as a separately managed worker service rather than scaling the Streamlit process.
 
