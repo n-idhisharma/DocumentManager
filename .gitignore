@@ -5,3 +5,9 @@ __pycache__/
 .streamlit/secrets.toml
 .env
 *.pyc
+.azure/
+
+# Local Azurite emulator data
+__azurite_db_*.json
+__blobstorage__/
+__queuestorage__/
