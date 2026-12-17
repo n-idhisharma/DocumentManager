@@ -51,6 +51,10 @@ The worker runs in the Streamlit process, while its queue is persisted in Postgr
 
 Azure AI Search requires all query terms for keyword matches, combines those results with vector matches above a 0.8 similarity score, and then applies Semantic Ranker to the top three results.
 
+## Embedding model
+
+Embeddings are generated locally with [FastEmbed](https://github.com/qdrant/fastembed) using `BAAI/bge-small-en-v1.5` (384 dimensions). The same model embeds document chunks at indexing time and search queries at query time, and its dimension sets the Azure AI Search vector field and the pgvector column. The model is downloaded on first use. To change it, update `EMBEDDING_MODEL` and `EMBEDDING_DIMENSIONS` in `document_manager/search.py`, then recreate the search index and pgvector table and re-index all documents.
+
 ## Architecture and data flow
 
 ```mermaid
